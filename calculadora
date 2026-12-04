@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Calculadora de Carros Dedicados</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#ECE8DC;color:#14213D;font-family:'DM Sans',Arial,sans-serif}
+header{background:#14213D;color:#F6F4EE;padding:16px}
+nav{display:flex;overflow-x:auto;background:#1D2E52;padding:0 8px;margin-bottom:24px}
+nav[hidden]{display:none}
+nav button{flex:0 0 auto;background:none;color:#C9D3E6;border:0;border-bottom:4px solid transparent;border-radius:0;padding:14px 18px}
+nav button:first-child{margin-left:auto}
+nav button:last-child{margin-right:auto}
+nav button[aria-current]{color:#fff;border-bottom-color:#E9A23B}
+main{max-width:760px;margin:0 auto;padding:0 16px 40px}
+.card{background:#fff;border:1px solid #D9D5C8;border-radius:20px;padding:28px}
+.tag{color:#1B6F6F;font-weight:700;text-transform:uppercase;letter-spacing:2px;font-size:13px}
+label{display:block;margin:14px 0 0;color:#5A6475;font-size:14px}
+input,select{display:block;width:100%;margin-top:6px;padding:12px;font:inherit;border:1px solid #CFCABB;border-radius:10px;background:#FAF8F3;color:#14213D}
+button{font:inherit;font-weight:700;padding:12px 20px;border-radius:10px;border:2px solid #14213D;background:#14213D;color:#F6F4EE;cursor:pointer}
+button:disabled{opacity:.4;cursor:not-allowed}
+button.sec{background:#fff;color:#14213D}
+.acoes{display:flex;gap:12px;margin-top:20px;flex-wrap:wrap}
+.box{background:#FAF8F3;border:1px solid #E2DED3;border-radius:14px;padding:18px;margin-top:18px}
+.preco{font-size:36px;font-weight:700;margin:4px 0}
+.menu{display:block;width:100%;text-align:left;margin-top:12px;padding:20px}
+.erro{color:#A32020;min-height:1.2em}
+small{color:#5A6475}
+</style>
+</head>
+<body>
+<header><strong>Calculadora de Carros Dedicados</strong></header>
+<nav id="nav"></nav>
+<main id="app"></main>
+<script>
+// ATENÇÃO: valores ILUSTRATIVOS. Substitua pela tabela de referência da empresa.
+const TABELA = {
+  veiculos: { "Sedan executivo": {base:4500, km:0.90}, "Van": {base:6500, km:1.30}, "Truck": {base:11000, km:2.80} },
+  motorista: 4200,
+  capatazia: 2800,
+  descontoPrazo: { 6:0, 12:0.03, 24:0.06 }
+};
+
+const UFS = "AC AL AP AM BA CE DF ES GO MA MT MS MG PA PB PR PE PI RJ RN RS RO RR SC SP SE TO".split(" ");
+// ICMS interestadual (Res. Senado 22/1989): 7% do Sul/Sudeste (menos ES) para N, NE, CO e ES; demais 12%.
+const SUL_SUDESTE = ["MG","PR","RJ","RS","SC","SP"];
+// ATENÇÃO: alíquota interna do transporte varia por estado. 12% é só um ponto de partida: CONFIRMAR com o fiscal.
+const ICMS_INTERNO = Object.fromEntries(UFS.map(uf => [uf, 0.12]));
+const aliquotaICMS = (o, d) => o === d ? ICMS_INTERNO[o] : SUL_SUDESTE.includes(o) && !SUL_SUDESTE.includes(d) ? 0.07 : 0.12;
+
+// Persistência no navegador (localStorage)
+const ler_ = k => { try { return JSON.parse(localStorage.getItem("calc." + k)) || []; } catch { return []; } };
+const db = { usuarios: ler_("usuarios"), clientes: ler_("clientes"), cotacoes: ler_("cotacoes") };
+function salvar(k) {
+  try { localStorage.setItem("calc." + k, JSON.stringify(db[k])); }
+  catch { alert("Não foi possível salvar neste navegador. Os dados serão perdidos ao recarregar."); }
+}
+async function hash(senha, sal) {
+  const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(sal + senha));
+  return Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, "0")).join("");
+}
+
+// CNPJ numérico ou alfanumérico (valor do caractere = código ASCII - 48)
+const limparCNPJ = v => v.toUpperCase().replace(/[.\/\-\s]/g, "");
+function cnpjValido(v) {
+  const c = limparCNPJ(v);
+  if (!/^[0-9A-Z]{12}\d{2}$/.test(c) || /^(.)\1{13}$/.test(c)) return false;
+  return [12, 13].every(n => {
+    let soma = 0;
+    for (let i = 0; i < n; i++) soma += (c.charCodeAt(i) - 48) * ((n - 1 - i) % 8 + 2);
+    const r = soma % 11;
+    return +c[n] === (r < 2 ? 0 : 11 - r);
+  });
+}
+const fmtCNPJ = c => c.replace(/^(.{2})(.{3})(.{3})(.{4})(.{2})$/, "$1.$2.$3/$4-$5");
+
+// Número da cotação: 5 dígitos começando por 1 (10001 a 19999)
+const proximoNumero = () => Math.max(10000, ...db.cotacoes.map(c => c.numero || 0)) + 1;
+for (const c of db.cotacoes) if (!c.numero) { c.numero = proximoNumero(); salvar("cotacoes"); }
+
+const estado = { aviso:"", usuario:null, atual:null, clienteId:"", tela:"cadastro" }; // status: pendente | aprovada | recusada
+const atual = () => db.cotacoes.find(c => c.id === estado.atual);
+const minhas = () => db.cotacoes.filter(c => c.usuario === estado.usuario);
+
+const brl = v => v.toLocaleString("pt-BR", {style:"currency", currency:"BRL"});
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const $ = s => document.querySelector(s);
+
+function calcular(c) {
+  const v = TABELA.veiculos[c.veiculo];
+  const fixo = v.base + (c.motorista ? TABELA.motorista : 0) + (c.capatazia ? TABELA.capatazia : 0);
+  // custo fixo proporcional às saídas no mês (22 = mês cheio) + km rodado
+  const bruto = fixo * (c.saidas / 22) + v.km * c.km;
+  return Math.round(bruto * (1 - TABELA.descontoPrazo[c.prazo]) * 100) / 100;
+}
+
+const resumo = c => `
+  <div class="box">
+    <p>Cliente: <b>${esc(c.cliente)}</b> (${esc(c.email)})<br>CNPJ: ${fmtCNPJ(c.cnpj)}</p>
+    <p>Veículo: <b>${c.veiculo}</b> · ${c.km.toLocaleString("pt-BR")} km/mês${c.saidas ? ` · ${c.saidas} saídas/mês` : ""}</p>
+    <p>Motorista: <b>${c.motorista ? "Incluso" : "Não"}</b> · Capatazia: <b>${c.capatazia ? "Incluída" : "Não"}</b></p>
+    <p>Prazo: <b>${c.prazo} meses</b></p>
+    <p>Rota: <b>${c.origem} → ${c.destino}</b></p>
+    <p>Valor sem ICMS: ${brl(c.semIcms)} · ICMS (${Math.round(c.aliquota * 100)}%): ${brl(c.icms)} · Pedágio: ${brl(c.pedagio || 0)}</p>
+    <p>Valor mensal: <b>${brl(c.preco)}</b></p>
+  </div>`;
+
+const TELAS = {
+  cadastro: {
+    titulo: "Cadastro", perfil: "Vendedor", liberada: () => true,
+    html: () => `
+      <h2>Criar conta</h2>
+      <form id="f" novalidate>
+        <label>Nome completo<input name="nome" autocomplete="name" required></label>
+        <label>E-mail<input name="email" type="email" autocomplete="email" required></label>
+        <label>Senha<input name="senha" type="password" autocomplete="new-password" required minlength="6"></label>
+        <label>Confirmar senha<input name="confirma" type="password" autocomplete="new-password" required></label>
+        <p class="erro" id="erro" role="alert"></p>
+        <div class="acoes"><button>Cadastrar</button><button type="button" class="sec" id="tenho">Já tenho conta</button></div>
+      </form>`,
+    ligar() {
+      $("#tenho").onclick = () => ir("login");
+      $("#f").onsubmit = async e => {
+        e.preventDefault();
+        const f = e.target, nome = f.elements.nome.value.trim(), email = f.elements.email.value.trim().toLowerCase();
+        const senha = f.elements.senha.value;
+        const erro = !nome ? "Informe seu nome."
+          : !email || !f.elements.email.checkValidity() ? "Informe um e-mail válido."
+          : senha.length < 6 ? "A senha precisa de 6 ou mais caracteres."
+          : senha !== f.elements.confirma.value ? "As senhas não conferem."
+          : db.usuarios.some(u => u.email === email) ? "Este e-mail já está cadastrado." : "";
+        if (erro) { $("#erro").textContent = erro; return; }
+        const sal = String(Math.random());
+        db.usuarios.push({ nome, email, sal, hash: await hash(senha, sal) }); salvar("usuarios");
+        estado.aviso = "Cadastro realizado. Entre com seu e-mail e senha.";
+        ir("login");
+      };
+    }
+  },
+  login: {
+    titulo: "Login", perfil: "Vendedor", liberada: () => true,
+    html: () => `
+      <h2>Entrar</h2>
+      <p role="status">${estado.aviso}</p>
+      <form id="f" novalidate>
+        <label>E-mail<input name="email" type="email" required placeholder="vendedor@empresa.com"></label>
+        <label>Senha<input name="senha" type="password" required minlength="6"></label>
+        <p class="erro" id="erro" role="alert"></p>
+        <div class="acoes"><button>Entrar</button><button type="button" class="sec" id="criar">Criar conta</button></div>
+      </form>`,
+    ligar() {
+      estado.aviso = "";
+      $("#criar").onclick = () => ir("cadastro");
+      $("#f").onsubmit = async e => {
+        e.preventDefault();
+        const email = e.target.elements.email.value.trim().toLowerCase();
+        const u = db.usuarios.find(x => x.email === email);
+        if (!u || u.hash !== await hash(e.target.elements.senha.value, u.sal)) { $("#erro").textContent = "E-mail ou senha incorretos."; return; }
+        estado.usuario = email;
+        ir("inicio");
+      };
+    }
+  },
+  inicio: {
+    titulo: "Início", perfil: "Menu principal", liberada: () => !!estado.usuario,
+    html: () => `
+      <h2>Olá, ${esc(db.usuarios.find(u => u.email === estado.usuario).nome)}. Para onde deseja ir?</h2>
+      ${[["clientes", "Clientes", "Cadastrar e consultar clientes"],
+         ["cotacao", "Nova cotação", "Calcular preço com ICMS e pedágio"],
+         ["cotacoes", "Cotações salvas", "Pesquisar pelo número, aprovar e ver a fatura"]]
+        .map(([k, t, d]) => `<button class="sec menu" data-ir="${k}">${t}<br><small>${d}</small></button>`).join("")}`,
+    ligar() {
+      document.querySelectorAll("[data-ir]").forEach(b => b.onclick = () => { estado.clienteId = ""; ir(b.dataset.ir); });
+    }
+  },
+  clientes: {
+    titulo: "Clientes", perfil: "Analista comercial", liberada: () => !!estado.usuario,
+    html: () => `
+      <h2>Cadastrar cliente</h2>
+      <form id="f" novalidate>
+        <label>Razão social<input name="razao"></label>
+        <label>CNPJ<input name="cnpj" maxlength="18" placeholder="00.000.000/0000-00"></label>
+        <label>E-mail<input name="email" type="email"></label>
+        <p class="erro" id="erro" role="alert"></p>
+        <button>Salvar cliente</button>
+      </form>
+      <h3>Clientes cadastrados</h3>
+      ${db.clientes.map(c => `<div class="box"><b>${esc(c.razao)}</b><br>${fmtCNPJ(c.cnpj)} · ${esc(c.email)}
+        <div class="acoes"><button class="sec" data-cotar="${c.id}">Nova cotação</button></div></div>`).join("") || "<p>Nenhum cliente ainda.</p>"}`,
+    ligar() {
+      
+      $("#f").onsubmit = e => {
+        e.preventDefault();
+        const el = e.target.elements, razao = el.razao.value.trim(), cnpj = limparCNPJ(el.cnpj.value), email = el.email.value.trim();
+        const erro = !razao ? "Informe a razão social."
+          : !cnpjValido(cnpj) ? "CNPJ inválido."
+          : db.clientes.some(c => c.cnpj === cnpj) ? "Este CNPJ já está cadastrado."
+          : !email || !el.email.checkValidity() ? "Informe um e-mail válido." : "";
+        if (erro) { $("#erro").textContent = erro; return; }
+        db.clientes.push({ id: String(Date.now()), razao, cnpj, email }); salvar("clientes"); ir("clientes");
+      };
+      document.querySelectorAll("[data-cotar]").forEach(b => b.onclick = () => { estado.clienteId = b.dataset.cotar; ir("cotacao"); });
+    }
+  },
+  cotacao: {
+    titulo: "Cotação", perfil: "Analista comercial", liberada: () => !!estado.usuario,
+    html: () => {
+      if (!db.clientes.length) return `<h2>Nova cotação</h2><p>Cadastre um cliente na tela Clientes antes de cotar.</p>`;
+      const ufs = `<option value="">Selecione</option>` + UFS.map(u => `<option>${u}</option>`).join("");
+      return `
+      <h2>Nova cotação</h2>
+      <form id="f">
+        <label>Cliente<select name="clienteId" required><option value="">Selecione</option>${db.clientes.map(c => `<option value="${c.id}">${esc(c.razao)} · ${fmtCNPJ(c.cnpj)}</option>`).join("")}</select></label>
+        <label>Estado de origem<select name="origem" required>${ufs}</select></label>
+        <label>Estado de destino<select name="destino" required>${ufs}</select></label>
+        <label>Tipo de veículo<select name="veiculo">${Object.keys(TABELA.veiculos).map(v => `<option>${v}</option>`).join("")}</select></label>
+        <label>Km mensal<input name="km" type="number" min="1" value="3200" required></label>
+        <label>Motorista<select name="motorista"><option value="1">Incluso</option><option value="">Não incluso</option></select></label>
+        <label>Capatazia<select name="capatazia"><option value="1">Incluída</option><option value="">Não incluída</option></select></label>
+        <label>Saídas do carro por mês<input name="saidas" type="number" min="1" max="31" step="1" value="22" required></label>
+        <label>Pedágio mensal (R$)<input name="pedagio" type="number" min="0" step="0.01" value="0" inputmode="decimal"></label>
+        <label>Prazo do contrato<select name="prazo"><option value="6">6 meses</option><option value="12" selected>12 meses</option><option value="24">24 meses</option></select></label>
+        <div class="box"><small>Preço mensal com ICMS (valores ilustrativos)</small><p class="preco" id="preco" aria-live="polite"></p><small id="detalhe"></small></div>
+        <div class="acoes"><button>Salvar e enviar para aprovação</button></div>
+      </form>`;
+    },
+    ligar() {
+      const f = $("#f");
+      if (!f) return;
+      f.elements.clienteId.value = estado.clienteId;
+      const montar = () => {
+        const d = Object.fromEntries(new FormData(f));
+        const c = { ...d, km:+d.km, saidas:+d.saidas, prazo:+d.prazo, pedagio:+d.pedagio || 0, motorista:!!d.motorista, capatazia:!!d.capatazia };
+        if (!c.origem || !c.destino || !(c.km > 0) || c.pedagio < 0 || !(Number.isInteger(c.saidas) && c.saidas >= 1 && c.saidas <= 31)) return null;
+        c.semIcms = calcular(c);
+        c.aliquota = aliquotaICMS(c.origem, c.destino);
+        // ICMS "por dentro": o imposto integra o próprio preço
+        c.preco = Math.round(c.semIcms / (1 - c.aliquota) * 100) / 100;
+        c.icms = Math.round((c.preco - c.semIcms) * 100) / 100;
+        // pedágio repassado à parte, fora da base do ICMS (confirmar com o fiscal)
+        c.preco = Math.round((c.preco + c.pedagio) * 100) / 100;
+        return c;
+      };
+      const atualizar = () => {
+        const c = montar();
+        $("#preco").textContent = c ? brl(c.preco) : "—";
+        $("#detalhe").textContent = c ? `Sem ICMS ${brl(c.semIcms)} + ICMS ${Math.round(c.aliquota * 100)}% ${brl(c.icms)} + pedágio ${brl(c.pedagio)}` : "Escolha origem e destino.";
+      };
+      f.oninput = atualizar;
+      f.onsubmit = e => {
+        e.preventDefault();
+        const c = montar(), cli = db.clientes.find(x => x.id === c?.clienteId);
+        if (!cli) return;
+        if (proximoNumero() > 19999) { alert("Numeração de cotações esgotada."); return; }
+        // guarda uma cópia dos dados do cliente e do preço no momento da cotação
+        const nova = { ...c, numero: proximoNumero(), id: String(Date.now()), usuario: estado.usuario, cliente: cli.razao, cnpj: cli.cnpj, email: cli.email,
+                       status: "pendente", criada: new Date().toISOString() };
+        db.cotacoes.push(nova); salvar("cotacoes");
+        estado.atual = nova.id; ir("aprovacao");
+      };
+      atualizar();
+    }
+  },
+  cotacoes: {
+    titulo: "Salvas", perfil: "Analista comercial", liberada: () => !!estado.usuario,
+    html: () => `<h2>Cotações salvas</h2>
+      <label>Pesquisar pelo número<input id="busca" inputmode="numeric" maxlength="5" placeholder="10001"></label>
+      <p id="nada" role="status"></p>` + (minhas().reverse().map(c => `
+      <div class="box" data-numero="${c.numero}"><b>Nº ${c.numero}</b> · <b>${esc(c.cliente)}</b> · ${c.origem} → ${c.destino}<br>
+        ${new Date(c.criada).toLocaleDateString("pt-BR")} · ${c.veiculo} · ${brl(c.preco)} · <b>${c.status}</b>
+        <div class="acoes"><button class="sec" data-abrir="${c.id}">Abrir</button></div></div>`).join("") || "<p>Nenhuma cotação ainda.</p>"),
+    ligar() {
+      $("#busca").oninput = e => {
+        const q = e.target.value = e.target.value.replace(/\D/g, "");
+        let achou = 0;
+        document.querySelectorAll("[data-numero]").forEach(b => { b.hidden = !b.dataset.numero.startsWith(q); if (!b.hidden) achou++; });
+        $("#nada").textContent = q && !achou ? "Nenhuma cotação com esse número." : "";
+      };
+      document.querySelectorAll("[data-abrir]").forEach(b => b.onclick = () => { estado.atual = b.dataset.abrir; ir("aprovacao"); });
+    }
+  },
+  aprovacao: {
+    titulo: "Aprovação", perfil: "Cliente", liberada: () => !!estado.usuario && !!atual(),
+    html: () => `
+      <h2>Proposta de carro dedicado nº ${atual().numero}</h2>
+      ${resumo(atual())}
+      <p>Ao aprovar, você recebe a fatura por e-mail, no valor total, em 15 dias.</p>
+      ${atual().status === "pendente"
+        ? `<div class="acoes"><button id="sim">Aprovar</button><button id="nao" class="sec">Recusar</button></div>`
+        : `<p role="status"><b>Proposta ${atual().status}.</b></p>`}`,
+    ligar() {
+      if (atual().status !== "pendente") return;
+      const decidir = s => { atual().status = s; if (s === "aprovada") atual().aprovadaEm = new Date().toISOString(); salvar("cotacoes"); };
+      $("#sim").onclick = () => { decidir("aprovada"); ir("fatura"); };
+      $("#nao").onclick = () => { decidir("recusada"); ir("aprovacao"); };
+    }
+  },
+  fatura: {
+    titulo: "Fatura", perfil: "Financeiro", liberada: () => !!estado.usuario && atual()?.status === "aprovada",
+    html: () => {
+      const c = atual();
+      const envio = new Date(c.aprovadaEm || c.criada); envio.setDate(envio.getDate() + 15);
+      return `
+      <h2>E-mail da fatura</h2>
+      <p>Para: ${esc(c.email)}<br><b>Assunto: Fatura do período · Carro dedicado</b></p>
+      <p>Olá, ${esc(c.cliente)}. Segue a fatura do seu contrato.</p>
+      <div class="box">Total a pagar<p class="preco">${brl(c.preco)}</p><small>Valor cheio</small></div>
+      <p>Envio previsto: <b>${envio.toLocaleDateString("pt-BR")}</b> (15 dias após a aprovação)</p>
+      <small>Simulação: nenhum e-mail é enviado de verdade.</small>`;
+    },
+    ligar() {}
+  }
+};
+
+function ir(nome) {
+  if (!TELAS[nome].liberada()) return;
+  estado.tela = nome;
+  const t = TELAS[nome];
+  $("#nav").innerHTML = Object.entries(TELAS).filter(([k]) => k !== "cadastro" && k !== "login").map(([k, v]) =>
+    `<button data-tela="${k}" ${k === nome ? 'aria-current="page"' : ""} ${v.liberada() ? "" : "disabled"}>${v.titulo}</button>`).join("") + `<button data-sair>Sair</button>`;
+  $("#nav").hidden = !estado.usuario;
+  $("#app").innerHTML = `<section class="card"><div class="tag">${t.perfil}</div>${t.html()}</section>`;
+  t.ligar();
+}
+
+$("#nav").onclick = e => { const b = e.target.closest("button"); if (!b) return;
+  if (!("sair" in b.dataset)) return ir(b.dataset.tela);
+  Object.assign(estado, { usuario:null, atual:null, clienteId:"", aviso:"Você saiu da conta." });
+  ir("login");
+};
+ir("cadastro");
+</script>
+</body>
+</html>
